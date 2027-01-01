@@ -1,0 +1,14 @@
+node_modules
+dist
+.DS_Store
+data
+.env
+
+.env.*
+!.env.example
+.cheapag
+# originals and backups, kept on this computer only
+/ref
+/*.zip
+/*.PNG
+/*.jpeg
