@@ -347,7 +347,7 @@ function site(req, res) {
   createReadStream(name).on('error', () => res.destroy()).pipe(res)
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+export function start() {
   const port = process.env.PORT || 3000
   createServer((req, res) => handler(req, res, () => site(req, res))).listen(port, () => console.log(`Aiwah is running on http://localhost:${port}`))
 }

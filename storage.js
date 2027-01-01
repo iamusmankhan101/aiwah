@@ -14,7 +14,8 @@ const aboutUser = (e, id) => (e.type === 'user' ? e.user.id === id : ['password'
 
 export const openStorage = (dir) => {
   if (process.env.DATABASE_URL) return database(process.env.DATABASE_URL)
-  if (process.env.VERCEL) throw new Error('DATABASE_URL is missing. Connect a Postgres database to this Vercel project, then redeploy.')
+  // Online, files can vanish with the next update, so they are used only when a folder was chosen on purpose.
+  if (process.env.VERCEL || (process.env.NODE_ENV === 'production' && !process.env.DATA_DIR)) throw new Error('DATABASE_URL is missing. Add the address of a Postgres database to the site settings, then redeploy.')
   return files(dir)
 }
 
