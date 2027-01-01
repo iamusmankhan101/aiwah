@@ -18,7 +18,6 @@ function Header() {
       <header className="wrap top">
         <nav aria-label="Main">
           <NavLink to="/shop">shop</NavLink>
-          <Link to="/shop?cat=platters">platters</Link>
           <NavLink to="/story">our story</NavLink>
           <NavLink to="/help">help</NavLink>
         </nav>
@@ -42,7 +41,7 @@ function Footer() {
           <div className="logo" role="img" aria-label="Aiwah" />
           <p>Handcrafted Libyan couscous, made in Lahore and inspired by our family's decade in Libya.</p>
         </div>
-        <div><h2>Shop</h2><Link to="/shop?cat=packs">Couscous packs</Link><Link to="/shop?cat=platters">Cooked platters</Link><Link to="/loved">Loved</Link></div>
+        <div><h2>Shop</h2><Link to="/shop">Couscous packs</Link><Link to="/loved">Loved</Link></div>
         <div><h2>Aiwah</h2><Link to="/story">Our story</Link><Link to="/help#faq">FAQs</Link><Link to="/orders">My orders</Link></div>
         <div>
           <h2>Contact</h2>

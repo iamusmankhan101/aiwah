@@ -2,7 +2,7 @@ import { products } from './products.js'
 import { Carousel, Head, Marquee, Pill } from './ui.jsx'
 import pack from './img/cut-black-500.webp'
 import couscous from './img/cut-couscous-bowl.webp'
-import dish from './img/cut-dish.webp'
+import olivePack from './img/cut-olive-500.webp'
 import handLeft from './img/hand-left.webp'
 import handMid from './img/hand-mid.webp'
 import handRight from './img/hand-right.webp'
@@ -20,7 +20,7 @@ const facts = [
 const reasons = [
   [couscous, 'Rolled the Libyan way', 'Quality durum semolina and olive oil, prepared by authentic Libyan methods to keep the real taste and texture.'],
   [pack, 'Half steamed for you', 'Serve it with vegetables, meat or sauce, or wherever you would normally reach for rice.'],
-  [dish, 'Or let us do the cooking', 'Lamb or chicken platters, slow-cooked until the meat falls right off the bone.'],
+  [olivePack, 'Brought to your door', 'Packs are available across Pakistan. Order online and pay in cash when they arrive.'],
 ]
 
 export function Home() {

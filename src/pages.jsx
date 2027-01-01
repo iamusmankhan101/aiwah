@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Link, NavLink, Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { categories, products } from './products.js'
-import { EMAIL, PHONE, PLATTER_CITY, due, feeText, hasPlatter, orderMessage, pkr, place, total, waLink } from './order.js'
+import { EMAIL, PHONE, due, feeText, orderMessage, pkr, place, total, waLink } from './order.js'
 import { OUTSIDE, deliveryFee, isArea, zones } from './delivery.js'
 import { api, useStore } from './store.jsx'
 import { Buy, Grid, Head, Icon, Love, Pill, Price } from './ui.jsx'
@@ -26,36 +26,31 @@ function Search({ q, onSearch }) {
   return (
     <form id="search" className="search" role="search" onSubmit={(e) => { e.preventDefault(); onSearch(new FormData(e.currentTarget).get('q').trim()) }}>
       <Icon name="search" />
-      <input key={focus ? key : q} autoFocus={focus} type="search" name="q" defaultValue={q} placeholder="Search couscous, lamb..." aria-label="Search products" />
+      <input key={focus ? key : q} autoFocus={focus} type="search" name="q" defaultValue={q} placeholder="Search couscous..." aria-label="Search products" />
     </form>
   )
 }
 
 export function Shop() {
   const [params, setParams] = useSearchParams()
-  const q = params.get('q') ?? '', cat = params.get('cat') ?? '', sort = params.get('sort') ?? ''
+  const q = params.get('q') ?? '', sort = params.get('sort') ?? ''
   const set = (key, value) => setParams((p) => { value ? p.set(key, value) : p.delete(key); return p }, { replace: true })
   const words = q.toLowerCase().split(/\s+/).filter(Boolean)
   const items = products.filter((p) => {
     const text = `${p.name} ${p.note} ${p.desc} ${categories[p.cat]}`.toLowerCase()
-    return (!cat || p.cat === cat) && words.every((w) => text.includes(w))
+    return words.every((w) => text.includes(w))
   })
   const compare = sorts[sort]?.[1]
   if (compare) items.sort(compare)
   return (
-    <Page title={q ? `Results for "${q}"` : categories[cat] ?? 'Shop'}>
+    <Page title={q ? `Results for "${q}"` : 'Shop'}>
       <div className="filters">
         <Search q={q} onSearch={(text) => set('q', text)} />
-        <div className="tabs" role="group" aria-label="Category">
-          {[['', 'All'], ...Object.entries(categories)].map(([id, label]) => (
-            <button key={id} aria-pressed={cat === id} onClick={() => set('cat', id)}>{label}</button>
-          ))}
-        </div>
         <label>Sort <select value={sort} onChange={(e) => set('sort', e.target.value)}>
           {Object.entries(sorts).map(([id, [label]]) => <option key={id} value={id}>{label}</option>)}
         </select></label>
       </div>
-      {items.length ? <Grid items={items} /> : <Empty text="Nothing matches that search. Try “couscous” or “lamb”." />}
+      {items.length ? <Grid items={items} /> : <Empty text="Nothing matches that search. Try “couscous” or “olive”." />}
     </Page>
   )
 }
@@ -80,12 +75,11 @@ function Detail({ product: p }) {
           </div>
         </div>
         <div className="info">
-          <Link to={`/shop?cat=${p.cat}`}>{categories[p.cat]}</Link>
+          <Link to="/shop">{categories[p.cat]}</Link>
           <h1>{p.name}</h1>
           <p className="note">{p.note}</p>
           <Price product={p} />
           <p>{p.desc}</p>
-          {p.cat === 'platters' && <p className="lahore">Delivered in Lahore only</p>}
           <div className="row"><Buy product={p} /><Love product={p} /></div>
           {p.price != null && <Pill to="/cart">View cart</Pill>}
         </div>
@@ -108,7 +102,6 @@ const Summary = ({ lines, area, children }) => (
     <h2>Your order</h2>
     {lines.map((l) => <p key={l.id} className="item"><img src={products.find((p) => p.id === l.id).image} alt="" /><span>{l.qty} x {l.name}</span><span>{pkr(l.price * l.qty)}</span></p>)}
     <p className="sum"><b>Subtotal</b><b>{pkr(total(lines))}</b></p>
-    {hasPlatter(lines, products) && <small><b>Cooked platters are delivered in Lahore only.</b></small>}
     {area && <p><span>Delivery</span><span>{feeText(deliveryFee(area))}</span></p>}
     {area && <p className="sum"><b>Cash to pay</b><b>{due({ lines, delivery: deliveryFee(area) })}</b></p>}
     {!area && <small>{rates}</small>}
@@ -172,7 +165,6 @@ function CheckoutForm() {
     e.preventDefault()
     if (state.busy) return
     const form = Object.fromEntries([...new FormData(e.currentTarget)].map(([k, v]) => [k, v.trim()]))
-    if (hasPlatter(lines, products) && form.area === OUTSIDE) return setState({ error: PLATTER_CITY, cart: true })
     setState({ busy: true })
     try {
       const data = await api('/api/orders', { ...form, key, items: Object.fromEntries(lines.map((l) => [l.id, l.qty])), total: total(lines), delivery: deliveryFee(form.area) })
@@ -221,7 +213,7 @@ function CheckoutForm() {
           <button className="pill" type="submit" disabled={state.busy}>{state.busy ? 'Placing order...' : 'Place order'}</button>
           {state.error && <p className="error" role="alert">{state.error}</p>}
           <Link className="link" to="/cart">Edit cart</Link>
-          {state.error && !state.cart && <a className="link" href={waLink('Hello Aiwah! I had trouble ordering on the website.')} target="_blank" rel="noreferrer">Get help on WhatsApp</a>}
+          {state.error && <a className="link" href={waLink('Hello Aiwah! I had trouble ordering on the website.')} target="_blank" rel="noreferrer">Get help on WhatsApp</a>}
         </Summary>
       </form>
     </Page>
@@ -402,7 +394,7 @@ export const Story = () => (
       <img src={glass} alt="Couscous in a hand-painted clay bowl beside an Aiwah pack" />
       <div>
         <p className="lead">Our family spent a decade on Libya's Mediterranean coast. We brought the cooking home to Lahore.</p>
-        <p>Whether you serve our light, steam-cooked couscous at home or order a slow-cooked lamb platter, every bite shares a cherished family tradition.</p>
+        <p>Every bite of our light, steam-cooked couscous shares a cherished family tradition.</p>
         <h2>What is couscous?</h2>
         <p>A traditional North African food made from durum wheat semolina and olive oil. Serve it with vegetables, meat or sauces, or in place of rice.</p>
         <h2>A thousand years of rolling</h2>
@@ -415,12 +407,11 @@ export const Story = () => (
 
 const faqs = [
   ['How do I order?', 'Add items to your cart, check out and place your order. We will contact you to confirm delivery.'],
-  ['Where do you deliver?', 'Our couscous packs are available across Pakistan, including Lahore, Islamabad and Karachi. Cooked platters are delivered in Lahore only. We contact you to confirm delivery to your address.'],
+  ['Where do you deliver?', 'Our couscous packs are available across Pakistan, including Lahore, Islamabad and Karachi. We contact you to confirm delivery to your address.'],
   ['How much is delivery?', `${rates} You see the exact charge at checkout. For other cities, or a Lahore area that is not listed, we confirm it with you before sending your order.`],
   ['How do I pay?', 'Cash on delivery. You pay when your order arrives; nothing is charged on this site.'],
   ['What does half steamed mean?', 'The couscous has already been partly steamed, so it needs less cooking at home.'],
   ['What is it made from?', 'Durum wheat semolina and olive oil. It contains wheat, so it is not gluten free.'],
-  ['How many does a platter serve?', 'Each lamb or chicken platter serves 1-2 people.'],
 ]
 export const Help = () => (
   <Page title="Help">

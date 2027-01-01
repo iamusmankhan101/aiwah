@@ -282,8 +282,8 @@ function ProductForm({ product, act }) {
       <label className="wide">Name<input name="name" defaultValue={p.name} required maxLength="80" /></label>
       <label>Price in PKR<input name="price" type="number" inputMode="numeric" min="1" max="1000000" step="1" defaultValue={p.price ?? ''} /><small>Leave empty to show “Ask for price”.</small></label>
       <label>Availability<select name="state" defaultValue={p.state}>{Object.entries(stateText).map(([k, label]) => <option key={k} value={k}>{label}</option>)}</select></label>
-      <label>Category<select name="cat" defaultValue={p.cat}>{Object.entries(categories).map(([k, label]) => <option key={k} value={k}>{label}</option>)}</select><small>Platters can only be ordered in Lahore.</small></label>
-      <label>Size or servings<input name="size" defaultValue={p.size} required maxLength="30" placeholder="500 g" /></label>
+      <input type="hidden" name="cat" value="packs" />
+      <label>Size<input name="size" defaultValue={p.size} required maxLength="30" placeholder="500 g" /></label>
       <label>Short note<input name="note" defaultValue={p.note} maxLength="40" placeholder="Half steamed" /></label>
       <label>Card colour<input name="tone" type="color" defaultValue={p.tone} /></label>
       <label className="wide">Description<textarea name="desc" rows="4" defaultValue={p.desc} required maxLength="1000" /></label>

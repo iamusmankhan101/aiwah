@@ -35,14 +35,6 @@ test('checkOrder accepts a good order and refuses bad or tampered ones', () => {
   assert.ok(checkOrder(null, products).error)
 })
 
-test('platters go to Lahore only, packs go anywhere', () => {
-  const menu = [{ id: 'pack', name: 'Pack', price: 800, cat: 'packs' }, { id: 'lamb', name: 'Lamb', price: 1800, cat: 'platters' }]
-  const order = (area, city, items, total) => checkOrder({ name: 'N', phone: '03001234567', house: 'House 5', street: 'Street 2', area, city, items, total, delivery: deliveryFee(area) }, menu)
-  assert.equal(order('Gulberg', undefined, { lamb: 1 }, 1800).order.city, 'Lahore')
-  assert.match(order(OUTSIDE, 'Karachi', { lamb: 1, pack: 1 }, 2600).error, /Lahore only/)
-  assert.ok(order(OUTSIDE, 'Karachi', { pack: 1 }, 800).order)
-})
-
 test('delivery charge follows the distance bands', () => {
   const lines = [{ id: 'a', name: 'A', price: 800, qty: 2 }]
   const pay = (area) => due({ lines, delivery: deliveryFee(area) })

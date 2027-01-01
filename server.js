@@ -1,7 +1,6 @@
 // Serves the built site, receives orders, emails them to the shop and runs the owner panel at /admin.
 import { createHash, createHmac, randomBytes, randomInt, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
-import { createReadStream, statSync } from 'node:fs'
-import { createServer } from 'node:http'
+import { createReadStream, existsSync, statSync } from 'node:fs'
 import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { waitUntil } from '@vercel/functions'
@@ -271,7 +270,7 @@ async function adminProduct(req, res, body) {
     id = slug
     for (let n = 2; products.has(id) || id === 'new'; n++) id = `${slug}-${n}`
   } else if (!products.has(id)) return bad(res, 'This product was deleted.')
-  await record({ type: 'product', date: now(), product: { id, ...p, cat: body.cat, unit: body.cat === 'platters' ? 'per platter' : 'per pack', price: body.price, tone: body.tone, state: body.state, images: body.images } })
+  await record({ type: 'product', date: now(), product: { id, ...p, cat: body.cat, unit: 'per pack', price: body.price, tone: body.tone, state: body.state, images: body.images } })
   send(res, 200, adminData({ id }))
 }
 async function adminProductDelete(req, res, { id }) {
@@ -336,8 +335,8 @@ export function handler(req, res, next) {
 }
 
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.webp': 'image/webp', '.png': 'image/png', '.jpg': 'image/jpeg', '.woff2': 'font/woff2', '.woff': 'font/woff' }
+const dist = join(root, existsSync(join(root, 'pages')) ? 'pages' : 'dist') // the Hostinger zip has its pages ready-made in `pages`
 function site(req, res) {
-  const dist = join(root, 'dist')
   let path
   try { path = resolve(dist, '.' + decodeURIComponent(req.url.split('?')[0])) } catch { return send(res, 400, 'Bad request') }
   const isFile = path.startsWith(dist + sep) && statSync(path, { throwIfNoEntry: false })?.isFile()
@@ -347,7 +346,5 @@ function site(req, res) {
   createReadStream(name).on('error', () => res.destroy()).pipe(res)
 }
 
-export function start() {
-  const port = process.env.PORT || 3000
-  createServer((req, res) => handler(req, res, () => site(req, res))).listen(port, () => console.log(`Aiwah is running on http://localhost:${port}`))
-}
+/** The whole site on one server: pages, shop and admin. */
+export const app = (req, res) => handler(req, res, () => site(req, res))

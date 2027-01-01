@@ -51,10 +51,6 @@ export function orderMessage(o) {
   ].join('\n')
 }
 
-export const PLATTER_CITY = 'Cooked platters are delivered in Lahore only. Please remove them from your cart, or choose a Lahore area.'
-/** Cooked food does not travel: true when any line is a platter. */
-export const hasPlatter = (lines, products) => lines.some((l) => products.find((p) => p.id === l.id)?.cat === 'platters')
-
 // field: [label, longest value, required]
 const fields = {
   name: ['full name', 80, true],
@@ -95,7 +91,6 @@ export function checkOrder(body, products) {
   if (!lines.length) return fail('Your cart is empty.')
   if (lines.length !== Object.keys(items).length || lines.some((l) => l.qty !== items[l.id]) || total(lines) !== body.total)
     return fail('Prices or products have changed. Please refresh the page and check your cart.', 409)
-  if (hasPlatter(lines, products) && order.area === OUTSIDE) return fail(PLATTER_CITY)
   const delivery = deliveryFee(order.area)
   if (body.delivery !== delivery) return fail('The delivery charge has changed. Please refresh the page and check your order.', 409)
   return { order: { ...order, lines, delivery, payment: 'cash on delivery' } }

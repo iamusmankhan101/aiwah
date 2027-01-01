@@ -8,7 +8,7 @@ export const imageUrl = (name) => (name.startsWith('/') ? name : files[`./img/${
 
 const view = ({ images, ...p }) => {
   const [image, ...photos] = images.map(imageUrl)
-  return { ...p, image, photos, full: images[0].endsWith('.jpg') } // .jpg has no cut-out background, so it fills its frame
+  return { ...p, image, photos, full: !/^cut-|\.webp$/.test(images[0]) } // only "cut-" files and .webp uploads have a cut-out background; other photos fill their frame
 }
 export let products = catalog.map(view)
 

@@ -1,5 +1,5 @@
-// Where the shop's data lives: a Postgres database when DATABASE_URL is set (Vercel), otherwise files in the data folder.
-// Both keep one append-only list of events, which server.js replays into memory.
+// Where the shop's data lives: the database in DATABASE_URL, either mysql:// (Hostinger) or postgres:// (Vercel),
+// otherwise files in the data folder. All keep one append-only list of events, which server.js replays into memory.
 //   pull()             events added since the last pull, oldest first
 //   append(e)          saves an event; false when the same order or account email is already there
 //   erase(id)          removes an account's events for good and tells every running copy to forget it
@@ -13,9 +13,10 @@ const uniq = (e) => (e.type === 'order' ? `order:${e.key}` : e.type === 'user' ?
 const aboutUser = (e, id) => (e.type === 'user' ? e.user.id === id : ['password', 'block'].includes(e.type) && e.id === id)
 
 export const openStorage = (dir) => {
-  if (process.env.DATABASE_URL) return database(process.env.DATABASE_URL)
+  const url = process.env.DATABASE_URL
+  if (url) return /^(mysql|mariadb):/.test(url) ? mysqlStorage(url) : postgresStorage(url)
   // Online, files can vanish with the next update, so they are used only when a folder was chosen on purpose.
-  if (process.env.VERCEL || (process.env.NODE_ENV === 'production' && !process.env.DATA_DIR)) throw new Error('DATABASE_URL is missing. Add the address of a Postgres database to the site settings, then redeploy.')
+  if (process.env.VERCEL || (process.env.NODE_ENV === 'production' && !process.env.DATA_DIR)) throw new Error('DATABASE_URL is missing. Add the address of a MySQL or Postgres database to the site settings, then redeploy.')
   return files(dir)
 }
 
@@ -63,7 +64,7 @@ function files(dir) {
 }
 
 // ponytail: every copy of the site replays all events when it starts. Add snapshots past 100k or so.
-async function database(connectionString) {
+async function postgresStorage(connectionString) {
   const [{ default: pg }, { attachDatabasePool }] = await Promise.all([import('pg'), import('@vercel/functions')])
   const pool = new pg.Pool({ connectionString, max: 3, idleTimeoutMillis: 5000, connectionTimeoutMillis: 10000 })
   pool.on('error', (e) => console.error('Idle database connection closed:', e.message))
@@ -99,5 +100,60 @@ async function database(connectionString) {
     savePhoto: (name, bytes) => sql('insert into photos values ($1, $2) on conflict do nothing', name, bytes),
     hasPhoto: async (name) => (await sql('select 1 from photos where name = $1', name)).length > 0,
     photo: async (name) => (await sql('select bytes from photos where name = $1', name))[0]?.bytes ?? null,
+  }
+}
+
+async function mysqlStorage(url) {
+  const { default: mysql } = await import('mysql2/promise')
+  const pool = mysql.createPool({ uri: url.replace(/^mariadb:/, 'mysql:'), connectionLimit: 4, maxIdle: 1, idleTimeout: 20000, connectTimeout: 10000, charset: 'utf8mb4' })
+  const sql = async (text, ...values) => (await pool.query(text, values))[0]
+  // Names and text compare byte for byte. `about` is the account an event belongs to, so it can be erased.
+  const table = 'engine=InnoDB default charset=utf8mb4 collate=utf8mb4_bin'
+  await sql(`create table if not exists events (id bigint unsigned auto_increment primary key, uniq varchar(191) unique, about varchar(64), data longtext not null, index (about)) ${table}`)
+  await sql(`create table if not exists photos (name varchar(100) primary key, bytes mediumblob not null) ${table}`)
+  await sql(`create table if not exists hits (name varchar(64) primary key, n int not null, since bigint not null) ${table}`)
+  await sql('delete from hits where since < ?', Date.now() - 86400000)
+  // Writers take turns, so events become visible in id order and pull() can never skip one.
+  async function inTurn(work) {
+    const c = await pool.getConnection()
+    try {
+      const [[{ got }]] = await c.query("select get_lock(left(concat('aiwah.', database()), 64), 10) as got")
+      if (got !== 1) throw new Error('The database is busy')
+      await c.beginTransaction()
+      const result = await work(c)
+      await c.commit()
+      await c.query("do release_lock(left(concat('aiwah.', database()), 64))")
+      c.release()
+      return result
+    } catch (e) { c.destroy(); throw e } // closing the connection undoes the change and frees the turn
+  }
+  const insert = (c, e, key, about = null) => c.query('insert into events (uniq, about, data) values (?, ?, ?)', [key, about, JSON.stringify(e)])
+  const append = (e, key = uniq(e)) => inTurn(async (c) => {
+    if (key && (await c.query('select 1 from events where uniq = ?', [key]))[0].length) return false
+    await insert(c, e, key, e.type === 'user' ? e.user.id : ['password', 'block'].includes(e.type) ? e.id : null)
+    return true
+  })
+  await append({ type: 'secret', value: randomBytes(32).toString('hex') }, 'secret') // kept from the first start on
+  let last = 0
+  return {
+    secret: JSON.parse((await sql("select data from events where uniq = 'secret'"))[0].data).value,
+    async pull() {
+      const rows = (await sql('select id, data from events where id > ? order by id', last)).filter((r) => r.id > last) // another request may have pulled meanwhile
+      if (rows.length) last = rows.at(-1).id
+      return rows.map((r) => JSON.parse(r.data))
+    },
+    append,
+    erase: (id) => inTurn(async (c) => {
+      await c.query('delete from events where about = ?', [id])
+      await insert(c, { type: 'user-delete', id }, null)
+    }),
+    async hit(key) {
+      const now = Date.now(), old = now - 600000
+      await sql('insert into hits values (?, 1, ?) on duplicate key update n = if(since < ?, 1, n + 1), since = if(since < ?, ?, since)', key, now, old, old, now)
+      return (await sql('select n from hits where name = ?', key))[0].n
+    },
+    savePhoto: (name, bytes) => sql('insert ignore into photos values (?, ?)', name, bytes),
+    hasPhoto: async (name) => (await sql('select 1 from photos where name = ?', name)).length > 0,
+    photo: async (name) => (await sql('select bytes from photos where name = ?', name))[0]?.bytes ?? null,
   }
 }

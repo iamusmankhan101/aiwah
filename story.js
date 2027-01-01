@@ -79,7 +79,7 @@ export async function story(t, { dir, port, run, env, saved }) {
   assert.equal((await photo(Buffer.from('<svg onload=alert(1)>'))).status, 400, 'only real photos')
   const { image } = await (await photo(Buffer.from('ffd8ffe000104a46', 'hex'))).json()
   assert.equal((await fetch(url + image)).headers.get('content-type'), 'image/jpeg')
-  const item = { name: 'Date Couscous', size: '250 g', note: '', desc: 'Sweet.', cat: 'packs', price: 950, tone: '#aa7733', state: 'live', images: [image, 'dish'] }
+  const item = { name: 'Date Couscous', size: '250 g', note: '', desc: 'Sweet.', cat: 'packs', price: 950, tone: '#aa7733', state: 'live', images: [image, 'handover'] }
   for (const wrong of [{ name: ' ' }, { price: 9.5 }, { price: -1 }, { price: '950' }, { cat: 'constructor' }, { tone: 'red;' }, { state: 'x' }, { images: [] }, { images: ['../../secret'] }, { images: ['/uploads/../secret'] }, { images: ['javascript:1'] }, { id: 'nope' }])
     assert.equal((await manage('product', { ...item, ...wrong })).status, 400, JSON.stringify(wrong))
   const made = await (await manage('product', item)).json()
@@ -134,7 +134,7 @@ export async function story(t, { dir, port, run, env, saved }) {
   const kept = await panel()
   assert.equal(kept.orders.find((o) => o.id === id).status, 'confirmed')
   assert.equal(kept.orders.find((o) => o.id === far.id).delivery, 450)
-  assert.deepEqual([kept.products.find((p) => p.id === made.id).state, kept.products.length], ['hidden', 6], 'products survive a restart')
+  assert.deepEqual([kept.products.find((p) => p.id === made.id).state, kept.products.length], ['hidden', 4], 'products survive a restart')
   assert.ok(!JSON.stringify(kept).includes((await saved()).match(/"password":"([^"]+)/)[1]), 'password hashes stay on the server')
   assert.equal((await call('/api/login', { email: 'buyer@example.com', password: pw2 })).status, 200)
   assert.equal((await mine(session(changed))).orders[0].id, own.id, 'sessions survive a restart')
@@ -158,4 +158,36 @@ export async function story(t, { dir, port, run, env, saved }) {
   let last
   for (let i = 0; i < 11; i++) last = await call('/api/login', { email: 'guess@example.com', password: pw })
   assert.equal(last.status, 429, 'password guessing is limited')
+}
+
+/** Three copies of the site on one database, all starting and writing at the same moment. */
+export async function sideBySide(t, { port, run, env }) {
+  const urls = await Promise.all([1, 2, 3].map((n) => new Promise((ok, bad) => {
+    const child = spawn(process.execPath, run, { env: { ...process.env, ...env, PORT: port + n, SMTP_PASSWORD: '', ADMIN_PASSWORD: 'only-for-this-test' }, stdio: ['ignore', 'pipe', 'inherit'] })
+    t.after(() => child.kill())
+    child.stdout.once('data', () => ok(`http://localhost:${port + n}`)); child.once('exit', () => bad(new Error('did not start')))
+  })))
+  const post = (url, path, body, cookie = '') => fetch(url + path, { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify(body) })
+  const order = (key) => ({ name: 'N', phone: '03001234567', house: '1', street: '2', area: 'Gulberg', items: { 'couscous-500g': 1 }, total: 800, delivery: 300, key: key.repeat(20) })
+  // All three start cold at once: one set of tables, one signing key.
+  const same = await Promise.all(urls.flatMap((u) => [1, 2].map(async () => (await (await post(u, '/api/orders', order('s'))).json()).id)))
+  assert.ok(same[0] && new Set(same).size === 1, 'six taps on three copies make one order')
+  const different = await Promise.all([...'abcdefghi'].map(async (k, i) => (await (await post(urls[i % 3], '/api/orders', order(k))).json()).id))
+  const boss = (await post(urls[0], '/api/admin/login', { password: 'only-for-this-test' })).headers.get('set-cookie').split(';')[0]
+  for (const u of urls) {
+    const { orders } = await (await fetch(u + '/api/admin', { headers: { Cookie: boss } })).json()
+    assert.deepEqual(orders.map((o) => o.id).sort(), [same[0], ...different].sort(), 'every copy has every order, and accepts the same login')
+  }
+  const password = crypto.randomUUID()
+  const joined = await Promise.all(urls.map((u) => post(u, '/api/signup', { name: 'N', email: 'n@example.com', password })))
+  assert.deepEqual(joined.map((r) => r.status).sort(), [201, 409, 409], 'one account per email')
+  const cookie = joined.find((r) => r.status === 201).headers.get('set-cookie').split(';')[0]
+  const who = async (u) => (await (await fetch(u + '/api/me', { headers: { Cookie: cookie } })).json()).account
+  assert.equal((await who(urls[1])).name, 'N')
+  const { users } = await (await fetch(urls[2] + '/api/admin', { headers: { Cookie: boss } })).json()
+  await post(urls[2], '/api/admin/user', { id: users[0].id, action: 'delete' }, boss)
+  for (const u of urls) assert.equal(await who(u), null, 'a deleted account is gone everywhere')
+  const tries = []
+  for (let i = 0; i < 12; i++) tries.push((await post(urls[i % 3], '/api/login', { email: 'g@example.com', password })).status)
+  assert.equal(tries.at(-1), 429, 'guessing is counted across copies')
 }
