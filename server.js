@@ -1,22 +1,22 @@
 // Serves the built site, receives orders, emails them to the shop and runs the owner panel at /admin.
 import { createHash, createHmac, randomBytes, randomInt, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
-import { appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { createReadStream, statSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { waitUntil } from '@vercel/functions'
 import nodemailer from 'nodemailer'
 import { catalog, categories } from './src/catalog.js'
 import { deliveryFee } from './src/delivery.js'
 import { EMAIL, PHONE, checkOrder, due, isEmail, feeText, orderMessage, pkr } from './src/order.js'
+import { openStorage } from './storage.js'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
 try { process.loadEnvFile(join(root, '.env')) } catch {} // optional file
 const dataDir = resolve(root, process.env.DATA_DIR || 'data')
-const file = join(dataDir, 'orders.jsonl')
 const statuses = ['new', 'confirmed', 'delivered', 'cancelled']
 
-// Append-only log, replayed at start: one line per order, product, account or change to one.
-// ponytail: one process, all orders in memory. Move to a database for several servers or 100k+ orders.
+// Everything in memory, rebuilt from the stored events: one per order, product, account or change to one.
 const orders = new Map(), byKey = new Map(), users = new Map(), byEmail = new Map()
 const products = new Map(catalog.map((p) => [p.id, { state: 'live', ...p }]))
 function apply(e) {
@@ -26,17 +26,23 @@ function apply(e) {
   else if (e.type === 'product') products.set(e.product.id, e.product)
   else if (e.type === 'product-delete') products.delete(e.id)
   else if (e.type === 'block') users.get(e.id).blocked = e.blocked
+  else if (e.type === 'user-delete') { byEmail.delete(users.get(e.id)?.email); users.delete(e.id) }
   else if (e.type === 'password') users.get(e.id).password = e.password
   else if (e.type === 'status' && orders.has(e.id)) orders.get(e.id).status = e.status
 }
-function record(e) { appendFileSync(file, JSON.stringify(e) + '\n', { mode: 0o600, flush: true }); apply(e) }
-mkdirSync(dataDir, { recursive: true })
-let log = ''
-try { log = readFileSync(file, 'utf8') } catch (e) { if (e.code !== 'ENOENT') throw e }
-log.split('\n').filter(Boolean).forEach((line, i) => {
-  try { apply(JSON.parse(line)) } catch { console.error(`orders.jsonl line ${i + 1} is damaged, skipped`) }
-})
-if (log && !log.endsWith('\n')) appendFileSync(file, '\n') // a crash mid-write must not swallow the next order
+
+let store, starting
+async function sync() {
+  for (const e of await store.pull()) try { apply(e) } catch { console.error(`Skipped a ${e.type} event that no longer fits`) }
+}
+/** Opens the storage on the first request, then picks up what other running copies have saved. */
+async function ready() {
+  starting ??= (async () => { store = await openStorage(dataDir) })()
+  try { await starting } catch (e) { starting = null; throw e } // try again on the next request
+  await sync()
+}
+/** Saves an event. False when that order or email was already saved. */
+async function record(e) { const added = await store.append(e); await sync(); return added }
 
 const { SMTP_HOST = 'mail.spacemail.com', SMTP_PORT = '465', SMTP_USER = EMAIL, SMTP_PASSWORD, ORDER_EMAIL = EMAIL } = process.env
 const mail = SMTP_PASSWORD && nodemailer.createTransport({
@@ -45,13 +51,17 @@ const mail = SMTP_PASSWORD && nodemailer.createTransport({
 })
 // The order is already saved, so a mail problem is logged and retried but never shown to the customer.
 // ponytail: retries live in memory and are lost on restart; /admin always has every order.
-async function deliver(label, message, waits = [30000, 300000]) {
+const RETRIES = process.env.VERCEL ? [5000] : [30000, 300000] // Vercel stops the function after a minute
+const deliver = (label, message) => waitUntil(attempt(label, message, RETRIES)) // keeps Vercel running after the reply
+async function attempt(label, message, waits) {
   try {
     await mail.sendMail({ from: `Aiwah <${SMTP_USER}>`, ...message })
     console.log(`Emailed ${label}`)
   } catch (e) {
     console.error(`Could not email ${label}: ${e.message}`)
-    if (waits.length) setTimeout(deliver, waits[0], label, message, waits.slice(1))
+    if (!waits.length) return
+    await new Promise((r) => setTimeout(r, waits[0]))
+    return attempt(label, message, waits.slice(1))
   }
 }
 function notify(order) {
@@ -64,19 +74,12 @@ function notify(order) {
   })
 }
 
-const secretFile = join(dataDir, 'secret')
-try { writeFileSync(secretFile, randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' }) } catch (e) { if (e.code !== 'EEXIST') throw e }
-const secret = readFileSync(secretFile, 'utf8')
-const SITE_URL = (process.env.SITE_URL ?? '').replace(/\/+$/, '')
+const { VERCEL_PROJECT_PRODUCTION_URL: VERCEL_URL } = process.env
+const SITE_URL = (process.env.SITE_URL || (VERCEL_URL ? `https://${VERCEL_URL}` : '')).replace(/\/+$/, '')
 
-const hits = new Map()
-function tooMany(req, action, max = 20, who) {
-  const ip = (process.env.TRUST_PROXY && req.headers['x-forwarded-for']?.split(',').pop().trim()) || req.socket.remoteAddress
-  const key = `${action} ${who ?? ip}`, now = Date.now()
-  if (hits.size > 10000) hits.clear()
-  const recent = (hits.get(key) ?? []).filter((t) => now - t < 600000)
-  hits.set(key, [...recent, now])
-  return recent.length >= max
+async function tooMany(req, action, max = 20, who) {
+  const ip = ((process.env.TRUST_PROXY || process.env.VERCEL) && req.headers['x-forwarded-for']?.split(',').pop().trim()) || req.socket.remoteAddress
+  return (await store.hit(hash(`${action} ${who ?? ip}`).toString('hex'))) > max
 }
 
 function send(res, status, body, headers = {}) {
@@ -94,21 +97,23 @@ async function read(req, max = 10000) {
 const onSale = () => [...products.values()].filter((p) => p.state !== 'hidden')
 
 async function createOrder(req, res, body) {
-  if (tooMany(req, 'order')) return send(res, 429, { error: 'Too many attempts. Please wait a few minutes, or call us.' })
+  if (await tooMany(req, 'order')) return send(res, 429, { error: 'Too many attempts. Please wait a few minutes, or call us.' })
   const { order, error, status } = checkOrder(body, onSale())
   if (error) return send(res, status, { error })
   if (typeof body.key !== 'string' || body.key.length < 16 || body.key.length > 64) return send(res, 400, { error: 'Invalid order.' })
   let saved = orders.get(byKey.get(body.key))
-  const isNew = !saved
+  let isNew = false
   if (!saved) {
     let id
     do id = 'AW-' + Array.from({ length: 6 }, () => '23456789ABCDEFGHJKMNPQRSTVWYZ'[randomInt(29)]).join(''); while (orders.has(id))
-    try { record({ type: 'order', key: body.key, order: { id, date: new Date().toISOString(), ...order, userId: currentUser(req)?.id } }) } catch (e) {
+    let added
+    try { added = await record({ type: 'order', key: body.key, order: { id, date: new Date().toISOString(), ...order, userId: currentUser(req)?.id } }) } catch (e) {
       console.error('ORDER NOT SAVED', e)
       return send(res, 500, { error: 'We could not save your order. Please try again, or call us.' })
     }
-    saved = orders.get(id)
-    console.log(`New order ${id}: ${due(saved)}`)
+    isNew = added // false when a double tap was saved a moment earlier
+    saved = orders.get(byKey.get(body.key))
+    if (added) console.log(`New order ${id}: ${due(saved)}`)
   }
   send(res, 201, { id: saved.id, date: saved.date, delivery: saved.delivery, payment: saved.payment, emailed: Boolean(mail && saved.email) })
   if (isNew) notify(saved) // after the reply: email trouble must never look like a failed order
@@ -127,7 +132,7 @@ const badPassword = (p) => typeof p !== 'string' || p.length < 8 || p.length > 1
 // Signed tokens for login and password reset. The signature covers the current password hash,
 // so changing the password ends every session and uses up every reset link.
 // ponytail: logout only clears the cookie; store sessions if you need "log out of all devices".
-const sign = (use, user, expires) => createHmac('sha256', secret).update(`${use}|${user.id}|${expires}|${user.password}`).digest('base64url')
+const sign = (use, user, expires) => createHmac('sha256', store.secret).update(`${use}|${user.id}|${expires}|${user.password}`).digest('base64url')
 const makeToken = (use, user, ms) => { const expires = Date.now() + ms; return `${user.id}.${expires}.${sign(use, user, expires)}` }
 function validToken(use, user, token) {
   const [, expires, signature] = String(token ?? '').split('.')
@@ -156,7 +161,7 @@ function me(req, res) {
   send(res, 200, user ? account(user) : { account: null })
 }
 async function signup(req, res, body) {
-  if (tooMany(req, 'signup', 10)) return send(res, 429, SLOW)
+  if (await tooMany(req, 'signup', 10)) return send(res, 429, SLOW)
   const name = typeof body.name === 'string' ? body.name.replace(/\s+/g, ' ').trim() : '', email = emailOf(body)
   if (!name || name.length > 80) return send(res, 400, { error: 'Please enter your name.' })
   if (!isEmail(email) || email.length > 120) return send(res, 400, { error: 'Please enter a valid email.' })
@@ -164,22 +169,22 @@ async function signup(req, res, body) {
   const password = await hashPassword(body.password)
   if (byEmail.has(email)) return send(res, 409, { error: 'There is already an account with this email. Please log in.' })
   const user = { id: randomUUID(), name, email, password, date: new Date().toISOString() }
-  record({ type: 'user', user })
-  signedIn(res, user, 201)
+  if (!(await record({ type: 'user', user }))) return send(res, 409, { error: 'There is already an account with this email. Please log in.' })
+  signedIn(res, users.get(user.id), 201)
 }
 async function login(req, res, body) {
   const email = emailOf(body)
-  if (tooMany(req, 'login', 30) || tooMany(req, 'login-email', 10, email)) return send(res, 429, SLOW)
+  if (await tooMany(req, 'login', 30) || await tooMany(req, 'login-email', 10, email)) return send(res, 429, SLOW)
   const user = byEmail.get(email)
   if (badPassword(body.password) || !(await passwordMatches(body.password, user?.password))) return send(res, 401, { error: 'That email and password do not match.' })
   if (user.blocked) return send(res, 403, { error: 'This account is blocked. Please contact us.' })
   signedIn(res, user)
 }
 const logout = (req, res) => send(res, 200, { account: null }, cookie('', 0))
-function forgot(req, res, body) {
+async function forgot(req, res, body) {
   if (!mail || !SITE_URL) return send(res, 503, { error: 'Password reset by email is not available yet. Please contact us and we will help.' })
   const email = emailOf(body)
-  if (tooMany(req, 'forgot', 10) || tooMany(req, 'forgot-email', 3, email)) return send(res, 429, SLOW)
+  if (await tooMany(req, 'forgot', 10) || await tooMany(req, 'forgot-email', 3, email)) return send(res, 429, SLOW)
   send(res, 200, { ok: true }) // same answer whether or not the account exists
   const user = byEmail.get(email)
   if (user && !user.blocked) deliver('a password reset link', {
@@ -188,15 +193,15 @@ function forgot(req, res, body) {
   })
 }
 async function reset(req, res, body) {
-  if (tooMany(req, 'reset', 10)) return send(res, 429, SLOW)
+  if (await tooMany(req, 'reset', 10)) return send(res, 429, SLOW)
   if (badPassword(body.password)) return send(res, 400, { error: 'Use a password of 8 to 128 characters.' })
   const expired = { error: 'This link has expired or was already used. Please ask for a new one.' }
   if (!userFrom('reset', body.token)) return send(res, 400, expired)
   const password = await hashPassword(body.password)
   const user = userFrom('reset', body.token) // again: another tab may have used the link meanwhile
   if (!user) return send(res, 400, expired)
-  record({ type: 'password', id: user.id, password, date: new Date().toISOString() })
-  signedIn(res, user)
+  await record({ type: 'password', id: user.id, password, date: new Date().toISOString() })
+  signedIn(res, users.get(user.id))
 }
 
 const hash = (s) => createHash('sha256').update(s).digest()
@@ -207,7 +212,7 @@ const owner = () => ({ id: 'owner', password: process.env.ADMIN_PASSWORD })
 const adminReady = () => (process.env.ADMIN_PASSWORD ?? '').length >= 12
 const isOwner = (req) => adminReady() && validToken('admin', owner(), readCookie(req, 'admin'))
 const adminCookie = (value, age) => ({ 'Set-Cookie': `admin=${value}; Path=/api/admin; HttpOnly; SameSite=Strict; Max-Age=${age}${SECURE}` })
-const ADMIN_OFF = { error: 'The admin panel is off. Set ADMIN_PASSWORD (12 characters or more) in the .env file, then restart.' }
+const ADMIN_OFF = { error: `The admin panel is off. Set ADMIN_PASSWORD (12 characters or more) in ${process.env.VERCEL ? 'the Vercel project settings, then redeploy' : 'the .env file, then restart'}.` }
 
 // ponytail: sends everything in one reply. Add paging when there are several thousand orders.
 const adminData = (extra) => ({
@@ -217,9 +222,9 @@ const adminData = (extra) => ({
   users: [...users.values()].reverse().map(({ password, ...u }) => u),
   alerts: mail ? ORDER_EMAIL : null,
 })
-function adminLogin(req, res, body) {
+async function adminLogin(req, res, body) {
   if (!adminReady()) return send(res, 503, ADMIN_OFF)
-  if (tooMany(req, 'admin', 10)) return send(res, 429, SLOW)
+  if (await tooMany(req, 'admin', 10)) return send(res, 429, SLOW)
   if (typeof body.password !== 'string' || !timingSafeEqual(hash(body.password), hash(process.env.ADMIN_PASSWORD))) return send(res, 401, { error: 'That password is not right.' })
   send(res, 200, adminData(), adminCookie(makeToken('admin', owner(), WEEK), WEEK / 1000))
 }
@@ -231,24 +236,24 @@ const ownerOnly = (route) => (req, res, body) => {
 const bad = (res, error = 'Invalid request.') => send(res, 400, { error })
 const now = () => new Date().toISOString()
 
-function adminOrder(req, res, { id, status, delivery }) {
+async function adminOrder(req, res, { id, status, delivery }) {
   const order = orders.get(id)
   if (!order) return bad(res)
   if (status !== undefined) {
     if (!statuses.includes(status)) return bad(res)
-    record({ type: 'status', id, status, date: now() })
+    await record({ type: 'status', id, status, date: now() })
   } else {
     if (deliveryFee(order.area) != null) return bad(res, 'The delivery charge for this area is fixed.')
     if (!Number.isInteger(delivery) || delivery < 0 || delivery > 100000) return bad(res, 'Enter the delivery charge in whole rupees.')
-    record({ type: 'fee', id, delivery, date: now() })
+    await record({ type: 'fee', id, delivery, date: now() })
   }
   send(res, 200, adminData())
 }
 
 const builtIn = new Set(catalog.flatMap((p) => p.images))
 const isUpload = (s) => /^\/uploads\/[0-9a-f]{32}\.(webp|png|jpg)$/.test(s)
-const isImage = (s) => typeof s === 'string' && (builtIn.has(s) || (isUpload(s) && existsSync(join(dataDir, s))))
-function adminProduct(req, res, body) {
+const isImage = async (s) => typeof s === 'string' && (builtIn.has(s) || (isUpload(s) && await store.hasPhoto(s)))
+async function adminProduct(req, res, body) {
   const p = {}
   for (const [field, label, max, required] of [['name', 'name', 80, true], ['size', 'size', 30, true], ['note', 'short note', 40], ['desc', 'description', 1000, true]]) {
     p[field] = typeof body[field] === 'string' ? body[field].trim() : ''
@@ -259,59 +264,50 @@ function adminProduct(req, res, body) {
   if (body.price !== null && !(Number.isInteger(body.price) && body.price > 0 && body.price <= 1000000)) return bad(res, 'Enter the price in whole rupees, or leave it empty for “Ask for price”.')
   if (!/^#[0-9a-f]{6}$/i.test(body.tone)) return bad(res, 'Please choose a colour.')
   if (!['live', 'soldout', 'hidden'].includes(body.state)) return bad(res)
-  if (!Array.isArray(body.images) || !body.images.length || body.images.length > 8 || !body.images.every(isImage)) return bad(res, 'Add between 1 and 8 photos.')
+  if (!Array.isArray(body.images) || !body.images.length || body.images.length > 8 || (await Promise.all(body.images.map(isImage))).includes(false)) return bad(res, 'Add between 1 and 8 photos.')
   let id = body.id
   if (id === undefined) {
     const slug = p.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40).replace(/^-|-$/g, '') || 'product'
     id = slug
     for (let n = 2; products.has(id) || id === 'new'; n++) id = `${slug}-${n}`
   } else if (!products.has(id)) return bad(res, 'This product was deleted.')
-  record({ type: 'product', date: now(), product: { id, ...p, cat: body.cat, unit: body.cat === 'platters' ? 'per platter' : 'per pack', price: body.price, tone: body.tone, state: body.state, images: body.images } })
+  await record({ type: 'product', date: now(), product: { id, ...p, cat: body.cat, unit: body.cat === 'platters' ? 'per platter' : 'per pack', price: body.price, tone: body.tone, state: body.state, images: body.images } })
   send(res, 200, adminData({ id }))
 }
-function adminProductDelete(req, res, { id }) {
+async function adminProductDelete(req, res, { id }) {
   if (!products.has(id)) return bad(res)
-  record({ type: 'product-delete', id, date: now() })
+  await record({ type: 'product-delete', id, date: now() })
   send(res, 200, adminData())
 }
 
-/** Really erase an account: its lines leave the file too. Orders stay, as sales records. */
-function erase(id) {
-  const keep = readFileSync(file, 'utf8').split('\n').filter((line) => {
-    try { const e = JSON.parse(line); return !(e.type === 'user' ? e.user.id === id : ['password', 'block'].includes(e.type) && e.id === id) } catch { return line }
-  })
-  writeFileSync(file + '.tmp', keep.join('\n') + '\n', { mode: 0o600, flush: true })
-  renameSync(file + '.tmp', file)
-  byEmail.delete(users.get(id).email)
-  users.delete(id)
-}
-function adminUser(req, res, { id, action }) {
+async function adminUser(req, res, { id, action }) {
   const user = users.get(id)
   if (!user) return bad(res)
-  if (action === 'block' || action === 'unblock') record({ type: 'block', id, blocked: action === 'block', date: now() })
-  else if (action === 'delete') erase(id)
+  if (action === 'block' || action === 'unblock') await record({ type: 'block', id, blocked: action === 'block', date: now() })
+  else if (action === 'delete') { await store.erase(id); await sync() } // its data is really removed; orders stay, as sales records
   else if (action === 'link' && !user.blocked) return send(res, 200, adminData({ token: makeToken('reset', user, 3600000) }))
   else return bad(res)
   send(res, 200, adminData())
 }
 
 // The type comes from the bytes, never from the sender.
-// ponytail: photos no product uses any more stay on disk. Sweep data/uploads if it ever grows large.
+// ponytail: photos no product uses any more stay stored. Sweep them if they ever take up much room.
 const kind = (b) => (b.subarray(0, 3).toString('hex') === 'ffd8ff' ? 'jpg' : b.subarray(0, 4).toString('hex') === '89504e47' ? 'png' : b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP' ? 'webp' : null)
 async function adminImage(req, res) {
   let bytes
-  try { bytes = await read(req, 8000000) } catch { return send(res, 413, { error: 'This photo is too large.' }) }
+  try { bytes = await read(req, 4000000) } catch { return send(res, 413, { error: 'This photo is too large.' }) }
   const ext = kind(bytes)
   if (!ext) return bad(res, 'Use a JPG, PNG or WebP photo.')
   const image = `/uploads/${hash(bytes).toString('hex').slice(0, 32)}.${ext}`
-  mkdirSync(join(dataDir, 'uploads'), { recursive: true })
-  writeFileSync(join(dataDir, image), bytes)
+  await store.savePhoto(image, bytes)
   send(res, 200, { image })
 }
-function upload(res, path) {
-  if (!isUpload(path) || !existsSync(join(dataDir, path))) return send(res, 404, 'Not found')
-  res.writeHead(200, { 'Content-Type': types[extname(path)], 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=31536000, immutable' })
-  createReadStream(join(dataDir, path)).on('error', () => res.destroy()).pipe(res)
+async function upload(res, path) {
+  const bytes = isUpload(path) && await store.photo(path)
+  if (!bytes) return send(res, 404, 'Not found')
+  // s-maxage lets Vercel's network keep the photo, so the database is asked about once per region.
+  res.writeHead(200, { 'Content-Type': types[extname(path)], 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=31536000, s-maxage=31536000, immutable' })
+  res.end(bytes)
 }
 
 const posts = { '/api/orders': createOrder, '/api/signup': signup, '/api/login': login, '/api/logout': logout, '/api/forgot': forgot, '/api/reset': reset,
@@ -331,12 +327,12 @@ async function post(req, res, route) {
 /** Handles the order, account and admin routes and passes anything else to next(). Also used by the Vite dev server. */
 export function handler(req, res, next) {
   const path = req.url.split('?')[0]
-  const work = path.startsWith('/uploads/') ? async () => upload(res, path)
+  const work = path.startsWith('/uploads/') ? () => upload(res, path)
     : path === '/api/admin/image' && req.method === 'POST' && !elsewhere(req) ? async () => ownerOnly(adminImage)(req, res)
     : Object.hasOwn(gets, path) && req.method === 'GET' ? async () => gets[path](req, res)
     : Object.hasOwn(posts, path) && req.method === 'POST' ? () => post(req, res, posts[path]) : null
   if (!work) return path.startsWith('/api/') ? send(res, 404, { error: 'Not found.' }) : next()
-  return work().catch((e) => { console.error(e); if (!res.headersSent) send(res, 500, { error: 'Something went wrong.' }) })
+  return ready().then(work).catch((e) => { console.error(e); if (!res.headersSent) send(res, 500, { error: 'Something went wrong.' }) })
 }
 
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.webp': 'image/webp', '.png': 'image/png', '.jpg': 'image/jpeg', '.woff2': 'font/woff2', '.woff': 'font/woff' }

@@ -156,7 +156,7 @@ function Orders({ data, id, act }) {
       side={<>
         <Find q={q} setQ={setQ} label="Name, phone, area or order number" />
         <Filters value={filter} set={setFilter} options={[['', 'All', found.length], ...Object.entries(statusText).map(([s, label]) => [s, label, found.filter((o) => o.status === s).length])]} />
-        {!data.alerts && <p className="adm-note">Order emails are off. Add SMTP_PASSWORD to the .env file to turn them on.</p>}
+        {!data.alerts && <p className="adm-note">Order emails are off. Add SMTP_PASSWORD to the site settings to turn them on.</p>}
       </>}
       list={found.filter((o) => !filter || o.status === filter).map((o) => (
         <Row key={o.id} to={`/admin/orders/${o.id}`}>
@@ -226,14 +226,15 @@ function Products({ data, id, act }) {
 }
 
 /** Shrink a photo before upload, which also drops its location data. Cut-outs keep their transparent background. */
-async function shrink(file) {
+async function shrink(file, longest = 1400) {
   const photo = await createImageBitmap(file).catch(() => { throw new Error(`${file.name} is not a photo we can read. Use JPG, PNG or WebP.`) })
-  const scale = Math.min(1, 1400 / Math.max(photo.width, photo.height))
+  const scale = Math.min(1, longest / Math.max(photo.width, photo.height))
   const canvas = Object.assign(document.createElement('canvas'), { width: Math.round(photo.width * scale), height: Math.round(photo.height * scale) })
   const ctx = canvas.getContext('2d')
   ctx.drawImage(photo, 0, 0, canvas.width, canvas.height)
   const clear = ctx.getImageData(0, 0, canvas.width, canvas.height).data.some((v, i) => i % 4 === 3 && v < 250)
-  return new Promise((ok) => canvas.toBlob(ok, clear ? 'image/webp' : 'image/jpeg', 0.86))
+  const small = await new Promise((ok) => canvas.toBlob(ok, clear ? 'image/webp' : 'image/jpeg', 0.86))
+  return small.size > 3500000 ? shrink(file, longest * 0.7) : small // Safari saves cut-outs as PNG, which can be too large to upload
 }
 
 function ProductForm({ product, act }) {
